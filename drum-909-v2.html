@@ -18,10 +18,10 @@
     /* 表面与控件 */
     --glow: #1b2438;
     --panel2: #151b2c;
-    --inset: var(--inset);
-    --inset2: var(--inset2);
-    --chip: var(--chip);
-    --chipline: var(--chipline);
+    --inset: #0d1220;
+    --inset2: #101627;
+    --chip: #1a2135;
+    --chipline: #2c3752;
     --hovertext: #aab8ff;
     --cell: #171e30;
     --cellbeat: #1c2438;
@@ -30,13 +30,13 @@
     --stepnum: #7c89a6;
     --nowline: #8fa3d9;
     /* 绿色 LED 系 */
-    --green: var(--green);
-    --ledbg: var(--ledbg);
-    --ledline: var(--ledline);
-    --playcolor: var(--playcolor);
-    --pbg1: var(--pbg1);
-    --pbg2: var(--pbg2);
-    --playline: var(--playline);
+    --green: #5df0a8;
+    --ledbg: #060a12;
+    --ledline: #1f2b45;
+    --playcolor: #7ef0b2;
+    --pbg1: #1f2a44;
+    --pbg2: #141b2e;
+    --playline: #34406a;
   }
   /* ---------- 浅色主题 ---------- */
   body.light {
@@ -1070,7 +1070,8 @@ function unpackState(o) {
   steps = STEP_OPTIONS.includes(+o.st) ? +o.st : 16;
   bassTimbre = ['saw', 'square', 'sine'].includes(o.bt) ? o.bt : 'saw';
   bassScale = o.bs === 'harm' ? 'harm' : 'penta';
-  volSlider.value = Math.min(100, Math.max(0, +o.vo || 80));
+  const vo = +o.vo;
+  volSlider.value = (vo >= 0 && vo <= 100) ? vo : 80;   // 0 是合法音量，不能走 || 回退
   const tv = String(o.tv).split(',').map(Number);
   trackVol = TRACKS.map((_, i) => (tv[i] >= 0 && tv[i] <= 100) ? tv[i] : 100);
   if (trackGains) trackGains.forEach((g, i) => g.gain.value = trackVol[i] / 100);
@@ -1282,59 +1283,66 @@ function audioBufferToWav(buf) {
   }
   return new Blob([ab], { type: 'audio/wav' });
 }
+let rendering = false;
 async function renderWav() {
+  if (rendering) return;               // 渲染期间防重复点击
   if (playing) stop();
+  rendering = true;
   toast('正在渲染 WAV…');
-  const loops = 2, spb = 60 / bpm / 4, sr = 44100;
-  const dur = 0.05 + spb * steps * loops + 1.2;
-  const octx = new OfflineAudioContext(2, Math.ceil(sr * dur), sr);
-  // 临时把音频引擎指到离线环境，渲染完换回
+  // 临时把音频引擎指到离线环境，无论成败都在 finally 里换回
   const saved = { ctx, master, trackGains, noiseBuf, bgf: bassGlideFrom };
-  ctx = octx; noiseBuf = null; bassGlideFrom = null;
-  master = octx.createGain();
-  master.gain.value = (+volSlider.value / 100) * 0.9;
-  const comp = octx.createDynamicsCompressor();
-  comp.threshold.value = -14; comp.ratio.value = 4;
-  master.connect(comp); comp.connect(octx.destination);
-  trackGains = TRACKS.map((_, i) => {
-    const g = octx.createGain();
-    g.gain.value = trackVol[i] / 100;
-    g.connect(master);
-    return g;
-  });
-  let t0 = 0.05;
-  for (let L = 0; L < loops; L++) {
-    const bk = banks[cur];
-    for (let s = 0; s < steps; s++) {
-      let t = t0 + s * spb;
-      if (s % 2 === 1) t += spb * (swing / 100) * 0.5;
-      TRACKS.forEach((tr, i) => {
-        const v = bk[i][s];
-        if (v && !muted[i]) {
-          if (tr.freq) {
-            trigger(tr, t, 1, i, v === 2 ? bassGlideFrom : null);
-            bassGlideFrom = tr.freq;
-          } else {
-            trigger(tr, t, v === 2 ? 1.35 : 1, i);
+  try {
+    const loops = 2, spb = 60 / bpm / 4, sr = 44100;
+    const dur = 0.05 + spb * steps * loops + 1.2;
+    const octx = new OfflineAudioContext(2, Math.ceil(sr * dur), sr);
+    ctx = octx; noiseBuf = null; bassGlideFrom = null;
+    master = octx.createGain();
+    master.gain.value = (+volSlider.value / 100) * 0.9;
+    const comp = octx.createDynamicsCompressor();
+    comp.threshold.value = -14; comp.ratio.value = 4;
+    master.connect(comp); comp.connect(octx.destination);
+    trackGains = TRACKS.map((_, i) => {
+      const g = octx.createGain();
+      g.gain.value = trackVol[i] / 100;
+      g.connect(master);
+      return g;
+    });
+    let t0 = 0.05;
+    for (let L = 0; L < loops; L++) {
+      const bk = banks[cur];
+      for (let s = 0; s < steps; s++) {
+        let t = t0 + s * spb;
+        if (s % 2 === 1) t += spb * (swing / 100) * 0.5;
+        TRACKS.forEach((tr, i) => {
+          const v = bk[i][s];
+          if (v && !muted[i]) {
+            if (tr.freq) {
+              trigger(tr, t, 1, i, v === 2 ? bassGlideFrom : null);
+              bassGlideFrom = tr.freq;
+            } else {
+              trigger(tr, t, v === 2 ? 1.35 : 1, i);
+            }
           }
-        }
-      });
+        });
+      }
+      t0 += spb * steps;
     }
-    t0 += spb * steps;
+    const rendered = await octx.startRendering();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(audioBufferToWav(rendered));
+    a.download = 'drum909-loop.wav';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast('WAV 已导出 🎧');
+  } catch (e) {
+    toast('渲染失败');
+  } finally {
+    ctx = saved.ctx; master = saved.master; trackGains = saved.trackGains;
+    noiseBuf = saved.noiseBuf; bassGlideFrom = saved.bgf;
+    rendering = false;
   }
-  const rendered = await octx.startRendering();
-  ctx = saved.ctx; master = saved.master; trackGains = saved.trackGains;
-  noiseBuf = saved.noiseBuf; bassGlideFrom = saved.bgf;
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(audioBufferToWav(rendered));
-  a.download = 'drum909-loop.wav';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  toast('WAV 已导出 🎧');
 }
-document.getElementById('wavBtn').addEventListener('click', () => {
-  renderWav().catch(() => toast('渲染失败'));
-});
+document.getElementById('wavBtn').addEventListener('click', renderWav);
 
 (function load() {
   let st = null;
