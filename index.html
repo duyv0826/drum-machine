@@ -63,6 +63,8 @@
     padding: 4px 10px; border-radius: 999px; letter-spacing: 1px;
     background: rgba(93,240,168,.06);
   }
+  a.badge { text-decoration: none; transition: border-color .12s, background .12s; }
+  a.badge:hover { border-color: rgba(93,240,168,.8); background: rgba(93,240,168,.14); }
 
   /* ---------- transport ---------- */
   .transport {
@@ -189,7 +191,10 @@
         <p>网页鼓机音序器 · 纯 Web Audio 合成 · 零依赖</p>
       </div>
     </div>
-    <span class="badge">16 STEPS · 6 TRACKS</span>
+    <span style="display:flex; align-items:center; gap:10px">
+      <a class="badge" href="drum-909-v2.html" title="V2：9 轨鼓组 + 合成贝斯、4 组音色库、循环曲、导出 WAV">V2 → 9 轨 · 贝斯 · 音色库</a>
+      <span class="badge">16 STEPS · 6 TRACKS</span>
+    </span>
   </header>
 
   <section class="transport">
@@ -593,7 +598,7 @@ document.getElementById('clearBtn').addEventListener('click', clearAll);
 document.getElementById('randomBtn').addEventListener('click', randomize);
 
 window.addEventListener('keydown', e => {
-  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); }   // 长按会连发 keydown
 });
 
 /* 初始加载一个预置，打开即能玩 */

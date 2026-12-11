@@ -440,6 +440,10 @@ let banks   = Array.from({ length: NBANKS }, () => TRACKS.map(() => Array(MAX_ST
 let muted   = TRACKS.map(() => false);
 let trackVol = TRACKS.map(() => 100);
 let cur = 0, mode = 'p';           // mode: 'p' 单节奏 | 's' 循环曲
+/* cur 是画面正在显示/编辑的音色库，schedBank 是调度器实际在读的库。两者只在循环曲
+   切库前的 ~120ms 提前量里不同：调度器得先把下一库的音符排好，画面却要等这一步
+   真的发声才换库（见 draw）。bankGen 是手动切库的代号，用来认出切库前排进队列的旧音符。 */
+let schedBank = 0, bankGen = 0;
 let bassGlideFrom = null;          // 调度中最近一次贝斯音高，供滑音用
 const cellEls = TRACKS.map(() => []);
 const rowEls = [], muteEls = [], tvolEls = [], stepnumEls = [];
@@ -651,6 +655,13 @@ function trigger(tr, t, vel = 1, idx = 0, glideFrom = null) {
   else voices[tr.id](t, vel, out);
 }
 
+/* 试听（点格子 / 点轨道名 / 按 1–9）。渲染 WAV 期间不发声：那时 ctx 是离线上下文 */
+function preview(tr, idx, vel = 1) {
+  if (rendering) return;
+  ensureAudio();
+  trigger(tr, ctx.currentTime + 0.001, vel, idx);
+}
+
 /* ================= 调度器（lookahead） ================= */
 const LOOKAHEAD = 25, SCHEDULE_AHEAD = 0.12;
 const stepDur = () => 60 / bpm / 4;
@@ -659,22 +670,26 @@ function bankEmpty(i) {
   return banks[i].every(row => row.every(v => !v));
 }
 
-/* 循环曲模式：跳到下一个非空音色库（含绕回自身） */
-function advanceSongBank() {
+/* 循环曲模式：从 from 起找下一个非空音色库（只有自己非空时绕回自身，全空则不动） */
+function nextSongBank(from) {
   for (let k = 1; k <= NBANKS; k++) {
-    const i = (cur + k) % NBANKS;
-    if (!bankEmpty(i)) { cur = i; break; }
+    const i = (from + k) % NBANKS;
+    if (!bankEmpty(i)) return i;
   }
-  updateBankChips();
-  refreshGrid();
+  return from;
+}
+/* 手动选库（点按钮 / 导入 / 重置）：画面与调度器同时切过去 */
+function setBank(i) {
+  cur = schedBank = i;
+  bankGen++;
 }
 
 function scheduler() {
   while (nextNoteTime < ctx.currentTime + SCHEDULE_AHEAD) {
     let t = nextNoteTime;
     if (currentStep % 2 === 1) t += stepDur() * (swing / 100) * 0.5;
-    notesInQueue.push({ step: currentStep, time: t });
-    const bk = banks[cur];
+    notesInQueue.push({ step: currentStep, time: t, bank: schedBank, gen: bankGen });
+    const bk = banks[schedBank];
     TRACKS.forEach((tr, i) => {
       const v = bk[i][currentStep];
       if (v && !muted[i]) {
@@ -689,23 +704,29 @@ function scheduler() {
     });
     nextNoteTime += stepDur();
     const ns = (currentStep + 1) % steps;
-    if (ns === 0 && mode === 's') advanceSongBank();
+    if (ns === 0 && mode === 's') schedBank = nextSongBank(schedBank);
     currentStep = ns;
   }
 }
 
 function draw() {
   if (playing && ctx) {
-    while (notesInQueue.length && notesInQueue[0].time <= ctx.currentTime) {
-      uiStep = notesInQueue[0].step;
-      notesInQueue.shift();
+    let n = null;
+    while (notesInQueue.length && notesInQueue[0].time <= ctx.currentTime) n = notesInQueue.shift();
+    if (n) {
+      /* 这一步真的发声了才换库。循环曲切库时，调度器已提前 ~120ms 把下一库的音符排好，
+         画面若跟着提前换，上一库的最后一步就会亮在下一库的格子上（闪错一格）。
+         gen 对不上 = 手动切库之前排进的旧音符：只走带，不切库、不闪灯。 */
+      draw.live = n.gen === bankGen;
+      if (draw.live && n.bank !== cur) { cur = n.bank; refreshGrid(); updateBankChips(); }
+      uiStep = n.step;
     }
     if (uiStep !== draw.last) {
       draw.last = uiStep;
       for (let s = 0; s < steps; s++)
         for (let t = 0; t < TRACKS.length; t++)
           cellEls[t][s].classList.toggle('now', s === uiStep);
-      if (uiStep >= 0)
+      if (uiStep >= 0 && draw.live)
         for (let t = 0; t < TRACKS.length; t++)
           if (banks[cur][t][uiStep] && !muted[t]) flash(cellEls[t][uiStep]);
     }
@@ -713,11 +734,18 @@ function draw() {
   requestAnimationFrame(draw);
 }
 draw.last = -2;
+draw.live = true;
 requestAnimationFrame(draw);
 
 function start() {
   ensureAudio();
-  if (mode === 's' && bankEmpty(cur)) advanceSongBank();
+  schedBank = cur;
+  bankGen++;
+  if (mode === 's' && bankEmpty(cur)) {
+    setBank(nextSongBank(cur));
+    refreshGrid();
+    updateBankChips();
+  }
   currentStep = 0;
   nextNoteTime = ctx.currentTime + 0.06;
   notesInQueue = [];
@@ -738,7 +766,12 @@ function stop() {
   playBtn.classList.remove('playing');
   playBtn.textContent = '▶';
 }
-function togglePlay() { playing ? stop() : start(); }
+function togglePlay() {
+  /* 渲染 WAV 期间不响应播放：此时 ctx 是离线上下文，起播会把音符排进离线渲染，
+     恢复实时上下文后调度器还会把中间空掉的时段一次性追补出来 */
+  if (rendering) return;
+  playing ? stop() : start();
+}
 
 /* ================= 构建网格 UI ================= */
 const board = document.getElementById('board');
@@ -770,10 +803,7 @@ board.addEventListener('contextmenu', e => e.preventDefault());
     label.style.setProperty('--c', tr.color);
     label.title = '试听 ' + tr.name;
     label.innerHTML = `<b>${tr.name}</b><span>${tr.en}</span>`;
-    label.addEventListener('click', () => {
-      ensureAudio();
-      trigger(tr, ctx.currentTime + 0.001, 1, t);
-    });
+    label.addEventListener('click', () => preview(tr, t));
     row.appendChild(label);
 
     const mute = document.createElement('button');
@@ -815,8 +845,7 @@ board.addEventListener('contextmenu', e => e.preventDefault());
         cell.classList.toggle('acc', v === 2 && !tr.freq);
         cell.classList.toggle('slide', v === 2 && !!tr.freq);
         if (v > 0) {
-          ensureAudio();
-          trigger(tr, ctx.currentTime + 0.001, v === 2 && !tr.freq ? 1.35 : 1, t);
+          preview(tr, t, v === 2 && !tr.freq ? 1.35 : 1);
           flash(cell);
         }
         updateBankChips();
@@ -877,7 +906,7 @@ function updateBankChips() {
   });
 }
 bankChips.forEach((c, i) => c.addEventListener('click', () => {
-  cur = i;
+  setBank(i);
   refreshGrid();
   updateBankChips();
   save();
@@ -999,13 +1028,16 @@ function randomize() {
                  bass0: 0.18, bass1: 0.08, bass2: 0.08, bass3: 0.08, bass4: 0.06, bass5: 0.05 };
   const bk = banks[cur];
   TRACKS.forEach((tr, i) => {
-    for (let s = 0; s < steps; s++) {
+    /* 整 32 步都重掷，不只是当前显示的步数 —— 否则切到更大步数时，后半段留着上一次的旧音符。
+       位置规则按每 16 步取模：切到 32 步时，后半段同样有第 1 拍的底鼓和 2/4 拍的军鼓。 */
+    for (let s = 0; s < MAX_STEPS; s++) {
+      const q = s % 16;
       let p = prob[tr.id];
-      if (tr.id === 'kick' && s === 0) p = 0.9;
-      if (tr.id === 'snare' && (s === 4 || s === 12)) p = 0.7;
-      if (tr.id === 'crash') p = s === 0 ? 0.5 : 0.01;
+      if (tr.id === 'kick' && q === 0) p = 0.9;
+      if (tr.id === 'snare' && (q === 4 || q === 12)) p = 0.7;
+      if (tr.id === 'crash') p = q === 0 ? 0.5 : 0.01;
       const hit = Math.random() < p;
-      const acc = hit && ((tr.id === 'kick' && s === 0) || (tr.id === 'snare' && (s === 4 || s === 12)));
+      const acc = hit && ((tr.id === 'kick' && q === 0) || (tr.id === 'snare' && (q === 4 || q === 12)));
       bk[i][s] = hit ? (acc ? 2 : 1) : 0;
     }
   });
@@ -1031,7 +1063,8 @@ function resetAll() {
   tvolEls.forEach(el => el.value = 100);
   try { localStorage.removeItem(LS_KEY); } catch (e) {}
   history.replaceState(null, '', location.pathname + location.search);
-  cur = 0; mode = 'p';
+  setBank(0); mode = 'p';
+  syncModeChips();
   setSteps(16);
   applyPreset(PRESETS.rock);
   toast('已重置');
@@ -1040,7 +1073,7 @@ function resetAll() {
 /* ================= 保存 / 载入 / 导出 / 分享 ================= */
 function packState() {
   return {
-    v: 2, b: bpm, s: swing, st: steps, c: cur, bt: bassTimbre, bs: bassScale,
+    v: 2, b: bpm, s: swing, st: steps, c: cur, bt: bassTimbre, bs: bassScale, md: mode,
     m: muted.map(x => x ? 1 : 0).join(''),
     vo: volSlider.value, tv: trackVol.join(','),
     k: banks.map(bk => bk.map(r => r.join('')).join('|')).join('?'),
@@ -1064,7 +1097,8 @@ function unpackState(o) {
       return vals;
     });
   });
-  cur = Math.min(NBANKS - 1, Math.max(0, o.c | 0));
+  setBank(Math.min(NBANKS - 1, Math.max(0, o.c | 0)));
+  if (o.md === 's' || o.md === 'p') mode = o.md;   // 旧存档 / 旧链接不带播放模式 → 保持现状
   if (String(o.m).length > TRACKS.length) throw new Error('bad mute');
   muted = TRACKS.map((_, i) => String(o.m)[i] === '1');
   bpm = Math.min(200, Math.max(60, +o.b || 110));
@@ -1242,6 +1276,7 @@ document.getElementById('tapBtn').addEventListener('click', () => {
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') {
     e.preventDefault();
+    if (e.repeat) return;   // 长按空格会连发 keydown，不拦的话播放/停止被来回切换
     // 防止焦点停在按钮上时触发二次点击
     if (document.activeElement && document.activeElement.tagName === 'BUTTON')
       document.activeElement.blur();
@@ -1251,10 +1286,7 @@ window.addEventListener('keydown', e => {
   const m = /^Digit([1-9])$/.exec(e.code);
   if (m && !e.repeat) {
     const i = +m[1] - 1;
-    if (i < TRACKS.length) {
-      ensureAudio();
-      trigger(TRACKS[i], ctx.currentTime + 0.001, 1, i);
-    }
+    if (i < TRACKS.length) preview(TRACKS[i], i);
   }
 });
 
@@ -1365,6 +1397,7 @@ document.getElementById('wavBtn').addEventListener('click', renderWav);
     try { unpackState(st); return; } catch (e) {}
   }
   applyPreset(PRESETS.rock);
+  syncUI();   // 首次访问没有存档：把步数显示、按钮状态同步一遍，否则 32 步会全部显示出来
 })();
 </script>
 </body>
